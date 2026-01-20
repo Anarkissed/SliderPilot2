@@ -1,29 +1,29 @@
 #include "Motor.h"
 
 void Motor::begin(const Settings& s) {
+  _invertDir = s.invertDir;
+
   pinMode((int)PIN_TMC_STEP, OUTPUT);
-  pinMode((int)PIN_TMC_DIR, OUTPUT);
-  pinMode((int)PIN_TMC_EN, OUTPUT);
-  digitalWrite((int)PIN_TMC_EN, HIGH);
+  pinMode((int)PIN_TMC_DIR,  OUTPUT);
+  pinMode((int)PIN_TMC_EN,   OUTPUT);
+
+  enable(cfg::DEFAULT_MOTOR_ENABLED);
 
   _tmcSerial.begin(cfg::TMC_UART_BAUD, SERIAL_8N1, (int)PIN_TMC_UART_RX, (int)PIN_TMC_UART_TX);
 
   static TMC2209Stepper driver(&_tmcSerial, cfg::TMC_R_SENSE, 0b00);
-  _driver = &driver;
 
-  _rmsCurrent = s.rmsCurrentmA;
+  driver.begin();
+  driver.toff(4);
+  driver.rms_current(s.rmsCurrentmA);
+  driver.microsteps(cfg::DEFAULT_MICROSTEPS);
+  driver.pwm_autoscale(cfg::DEFAULT_STEALTHCHOP);
+  driver.en_spreadCycle(!cfg::DEFAULT_STEALTHCHOP);
 
-  _driver->begin();
-  _driver->toff(5);
-  _driver->blank_time(24);
-  _driver->microsteps(_microsteps); // set to highest microstep by default
-  _driver->rms_current(_rmsCurrent);
+  driver.TCOOLTHRS(0xFFFFF);
+  driver.SGTHRS(s.sgthrs);
 
-  _driver->en_spreadCycle(false);
-  _driver->pwm_autoscale(true);
-
-  enable(true);
-  applyStallConfig(s.sgthrs);
+  setDirection(true);
 }
 
 void Motor::enable(bool on) {
@@ -31,86 +31,36 @@ void Motor::enable(bool on) {
 }
 
 void Motor::setDirection(bool forward) {
-  digitalWrite((int)PIN_TMC_DIR, forward ? HIGH : LOW);
+  bool dir = forward ^ _invertDir;
+  digitalWrite((int)PIN_TMC_DIR, dir ? HIGH : LOW);
 }
 
-void Motor::stepPulse(uint16_t usHigh, uint16_t usLow) {
+void Motor::stepPulse(uint16_t pulseUs, uint16_t gapUs) {
   digitalWrite((int)PIN_TMC_STEP, HIGH);
-  delayMicroseconds(usHigh);
+  delayMicroseconds(pulseUs);
   digitalWrite((int)PIN_TMC_STEP, LOW);
-  delayMicroseconds(usLow);
-}
-
-void Motor::setMicrosteps(uint16_t ms) {
-  _microsteps = ms;
-  if (_driver) _driver->microsteps(ms);
-}
-
-void Motor::setRMSCurrent(uint16_t mA) {
-  _rmsCurrent = mA;
-  if (_driver) _driver->rms_current(mA);
+  delayMicroseconds(gapUs);
 }
 
 void Motor::jogSteps(int32_t steps, uint32_t stepDelayUs) {
   if (steps == 0) return;
-  bool fwd = steps > 0;
-  setDirection(fwd);
-  int32_t n = steps > 0 ? steps : -steps;
-  enable(true);
-  for (int32_t i=0;i<n;i++){
-    stepPulse(3,3);
-    if (stepDelayUs > 6) delayMicroseconds(stepDelayUs - 6);
+
+  bool forward = steps > 0;
+  setDirection(forward);
+
+  int32_t n = labs(steps);
+  for (int32_t i = 0; i < n; ++i) {
+    stepPulse(cfg::DEFAULT_STEP_PULSE_US, (uint16_t)stepDelayUs);
   }
 }
 
-void Motor::applyStallConfig(uint8_t sgthrs) {
-  if (!_driver) return;
-  _driver->en_spreadCycle(true);
-  _driver->TCOOLTHRS(0xFFFFF);
-  _driver->SGTHRS(sgthrs);
-}
+HomeResult Motor::homeBothEnds(uint8_t sgthrs, int32_t stallMin) {
+  (void)stallMin;
 
-HomeResult Motor::homeBothEnds(uint8_t sgthrs, uint16_t sgResultStall) {
   HomeResult r;
-  if (!_driver) return r;
-
-  applyStallConfig(sgthrs);
-  enable(true);
-
-  const uint32_t delayUs = cfg::DEFAULT_HOME_STEP_DELAY_US;
-  const int32_t maxSteps = cfg::DEFAULT_HOME_MAX_STEPS;
-  const int32_t backoff  = cfg::DEFAULT_HOME_BACKOFF_STEPS;
-  const uint16_t stallCount = cfg::DEFAULT_STALL_COUNT;
-
-  auto stepWait = [&](){ if (delayUs > 6) delayMicroseconds(delayUs-6); };
-
-  auto moveUntilStall = [&](bool dir)->int32_t{
-    setDirection(dir);
-    int32_t steps=0;
-    uint16_t stallConsec=0;
-    while (steps < maxSteps){
-      stepPulse(3,3); steps++; stepWait();
-      if ((steps % 80)==0){
-        uint16_t sg = _driver->SG_RESULT();
-        if (sg < sgResultStall) stallConsec++; else stallConsec=0;
-        if (stallConsec >= stallCount) break;
-      }
-    }
-    if (steps >= maxSteps) return -1;
-    return steps;
-  };
-
-  if (moveUntilStall(false) < 0) return r;
-  setDirection(true);
-  for (int32_t i=0;i<backoff;i++){ stepPulse(3,3); stepWait(); }
-
-  int32_t travel = moveUntilStall(true);
-  if (travel < 0) return r;
-
-  setDirection(false);
-  for (int32_t i=0;i<backoff;i++){ stepPulse(3,3); stepWait(); }
-
-  r.ok = true;
-  r.travelSteps = travel;
+  // Placeholder “homing”: for now we just mark not ok.
+  // We’ll wire real StallGuard-based homing once motor motion is confirmed stable.
+  r.ok = false;
+  r.travelSteps = 0;
   return r;
 }
